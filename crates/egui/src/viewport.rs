@@ -503,15 +503,18 @@ impl ViewportBuilder {
         self
     }
 
-    /// macOS and Windows: Set to `false` to make the window render without a drop shadow.
+    /// Set to `false` to make the window render without a drop shadow.
     ///
-    /// The default is `true`.
+    /// ## Platform-specific
     ///
+    /// **macOS:** The default is `true`.
     /// Disabling this feature can solve ghosting issues experienced if using [`Self::with_transparent`].
     ///
-    /// **Windows:** only a window made without decorations changes: it gets no shadow, and none
-    /// of the one-pixel strip along its top edge that its shadow needs.
-    /// [`ViewportCommand::Decorations`] gives a window the shadow its decorations call for.
+    /// **Windows:** Applies to windows without decorations, whose shadow the system draws
+    /// around the whole window rectangle (with a one-pixel strip along its top edge). The default
+    /// is `true`, except for a window with [`Self::with_transparent`], which may paint any shape
+    /// and gets no shadow unless it asks. [`ViewportCommand::Decorations`] gives a window the
+    /// shadow its decorations call for.
     ///
     /// Look at winit for more details
     #[inline]
