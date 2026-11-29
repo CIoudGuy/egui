@@ -1283,6 +1283,7 @@ dependencies = [
  "serde",
  "static_assertions",
  "wasm-bindgen",
+ "wayland-sys",
  "web-sys",
  "web-time",
  "wgpu",
