@@ -1083,6 +1083,27 @@ impl State {
 
         let logical_key = key_from_winit_key(winit_logical_key);
 
+        // Windows treats Ctrl+Alt as AltGr, so a layout can type a character with it, as
+        // Ctrl+Alt+W types `?` on Brazilian ABNT2. That is text, not a shortcut, and the
+        // filter below would drop it because Ctrl is held. `text_with_all_modifiers` is
+        // only set when Windows itself produced a character for the whole combination.
+        #[cfg(windows)]
+        {
+            use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
+            if pressed
+                && self.modifiers.ctrl
+                && self.modifiers.alt
+                && let Some(typed) = event.text_with_all_modifiers()
+                && !typed.is_empty()
+                && typed.chars().all(is_printable_char)
+            {
+                self.egui_input
+                    .events
+                    .push(egui::Event::Text(typed.to_owned()));
+                return;
+            }
+        }
+
         // Helpful logging to enable when adding new key support
         log::trace!(
             "logical {:?} -> {:?},  physical {:?} -> {:?}",
