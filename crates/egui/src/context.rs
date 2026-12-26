@@ -1,6 +1,11 @@
 #![warn(missing_docs)] // Let's keep `Context` well-documented.
 
-use core::{cell::RefCell, panic::Location, time::Duration};
+use core::{
+    cell::RefCell,
+    panic::Location,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use std::{borrow::Cow, sync::Arc};
 
 use emath::GuiRounding as _;
@@ -597,6 +602,17 @@ impl ContextImpl {
         }
     }
 
+    /// Could any viewport be collecting an AccessKit tree this pass?
+    ///
+    /// `false` means [`Self::accesskit_node_builder`] returns `None` for every id.
+    fn may_collect_accesskit(&self) -> bool {
+        self.is_accesskit_enabled
+            || self
+                .viewports
+                .values()
+                .any(|viewport| viewport.this_pass.accesskit_state.is_some())
+    }
+
     fn accesskit_node_builder(&mut self, id: Id) -> Option<&mut accesskit::Node> {
         let this_pass = &mut self.viewport().this_pass;
         let state = this_pass.accesskit_state.as_mut()?;
@@ -726,7 +742,19 @@ impl ContextImpl {
 /// }
 /// ```
 #[derive(Clone)]
-pub struct Context(Arc<RwLock<ContextImpl>>);
+pub struct Context(Arc<ContextShared>);
+
+struct ContextShared {
+    /// Mirrors [`ContextImpl::may_collect_accesskit`], readable without the lock.
+    ///
+    /// When it is `false` the accessibility bookkeeping that runs for every widget
+    /// returns at once instead of taking the write lock to find no AccessKit state.
+    /// It is updated, under the write lock, wherever that answer can change:
+    /// at the start and end of a pass, and when AccessKit is enabled or disabled.
+    may_collect_accesskit: AtomicBool,
+
+    ctx: RwLock<ContextImpl>,
+}
 
 impl core::fmt::Debug for Context {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -747,7 +775,10 @@ impl Default for Context {
             viewports: core::iter::once((ViewportId::ROOT, ViewportState::default())).collect(),
             ..Default::default()
         };
-        let ctx = Self(Arc::new(RwLock::new(ctx_impl)));
+        let ctx = Self(Arc::new(ContextShared {
+            may_collect_accesskit: AtomicBool::new(false),
+            ctx: RwLock::new(ctx_impl),
+        }));
 
         ctx.add_plugin(plugin::CallbackPlugin::default());
 
@@ -763,12 +794,32 @@ impl Default for Context {
 impl Context {
     /// Do read-only (shared access) transaction on Context
     fn read<R>(&self, reader: impl FnOnce(&ContextImpl) -> R) -> R {
-        reader(&self.0.read())
+        reader(&self.0.ctx.read())
     }
 
     /// Do read-write (exclusive access) transaction on Context
     fn write<R>(&self, writer: impl FnOnce(&mut ContextImpl) -> R) -> R {
-        writer(&mut self.0.write())
+        writer(&mut self.0.ctx.write())
+    }
+
+    /// Like [`Self::write`], then refresh [`ContextShared::may_collect_accesskit`]
+    /// before the lock is released.
+    ///
+    /// Use it for every write that can change [`ContextImpl::may_collect_accesskit`].
+    fn write_accesskit_state<R>(&self, writer: impl FnOnce(&mut ContextImpl) -> R) -> R {
+        let mut ctx = self.0.ctx.write();
+        let result = writer(&mut ctx);
+        self.0
+            .may_collect_accesskit
+            .store(ctx.may_collect_accesskit(), Ordering::Relaxed);
+        result
+    }
+
+    /// `false` when no AccessKit tree is being collected, so accessibility
+    /// bookkeeping can be skipped without taking the lock.
+    #[inline]
+    fn may_collect_accesskit(&self) -> bool {
+        self.0.may_collect_accesskit.load(Ordering::Relaxed)
     }
 
     /// Run the ui code for one frame.
@@ -971,7 +1022,7 @@ impl Context {
         let plugins = self.read(|ctx| ctx.plugins.ordered_plugins());
         plugins.on_input(self, &mut new_input);
 
-        self.write(|ctx| ctx.begin_pass(new_input));
+        self.write_accesskit_state(|ctx| ctx.begin_pass(new_input));
     }
 }
 
@@ -1273,6 +1324,53 @@ impl Context {
             // but also to know when we have reached the widget we are checking for cover.
             viewport.this_pass.widgets.insert(w.layer_id, w, options);
 
+            // Handle AccessKit scroll requests for this widget under the same lock.
+            // A `Ui` registers with `Rect::NOTHING` before its real rect is known;
+            // scrolling needs the real one.
+            if w.rect != Rect::NOTHING {
+                use crate::{Align, pass_state::ScrollTarget, style::ScrollAnimation};
+                viewport
+                    .input
+                    .consume_accesskit_action_requests(w.id, |request| {
+                        use accesskit::Action;
+
+                        // TODO(lucasmerlin): Correctly handle the scroll unit:
+                        // https://github.com/AccessKit/accesskit/blob/e639c0e0d8ccbfd9dff302d972fa06f9766d608e/common/src/lib.rs#L2621
+                        const DISTANCE: f32 = 100.0;
+
+                        match &request.action {
+                            Action::ScrollIntoView => {
+                                viewport.this_pass.scroll_target = [
+                                    Some(ScrollTarget::new(
+                                        w.rect.x_range(),
+                                        Some(Align::Center),
+                                        ScrollAnimation::none(),
+                                    )),
+                                    Some(ScrollTarget::new(
+                                        w.rect.y_range(),
+                                        Some(Align::Center),
+                                        ScrollAnimation::none(),
+                                    )),
+                                ];
+                            }
+                            Action::ScrollDown => {
+                                viewport.this_pass.scroll_delta.0 += DISTANCE * Vec2::UP;
+                            }
+                            Action::ScrollUp => {
+                                viewport.this_pass.scroll_delta.0 += DISTANCE * Vec2::DOWN;
+                            }
+                            Action::ScrollLeft => {
+                                viewport.this_pass.scroll_delta.0 += DISTANCE * Vec2::LEFT;
+                            }
+                            Action::ScrollRight => {
+                                viewport.this_pass.scroll_delta.0 += DISTANCE * Vec2::RIGHT;
+                            }
+                            _ => return false,
+                        }
+                        true
+                    });
+            }
+
             if allow_focus && interested_in_focus {
                 ctx.memory.interested_in_focus(w.id, w.layer_id);
             }
@@ -1302,52 +1400,6 @@ impl Context {
             // some information is written to the node twice.
             self.accesskit_node_builder(w.id, |builder| res.fill_accesskit_node_common(builder));
         }
-
-        self.write(|ctx| {
-            use crate::{Align, pass_state::ScrollTarget, style::ScrollAnimation};
-            let viewport = ctx.viewport_for(ctx.viewport_id());
-
-            viewport
-                .input
-                .consume_accesskit_action_requests(res.id, |request| {
-                    use accesskit::Action;
-
-                    // TODO(lucasmerlin): Correctly handle the scroll unit:
-                    // https://github.com/AccessKit/accesskit/blob/e639c0e0d8ccbfd9dff302d972fa06f9766d608e/common/src/lib.rs#L2621
-                    const DISTANCE: f32 = 100.0;
-
-                    match &request.action {
-                        Action::ScrollIntoView => {
-                            viewport.this_pass.scroll_target = [
-                                Some(ScrollTarget::new(
-                                    res.rect.x_range(),
-                                    Some(Align::Center),
-                                    ScrollAnimation::none(),
-                                )),
-                                Some(ScrollTarget::new(
-                                    res.rect.y_range(),
-                                    Some(Align::Center),
-                                    ScrollAnimation::none(),
-                                )),
-                            ];
-                        }
-                        Action::ScrollDown => {
-                            viewport.this_pass.scroll_delta.0 += DISTANCE * Vec2::UP;
-                        }
-                        Action::ScrollUp => {
-                            viewport.this_pass.scroll_delta.0 += DISTANCE * Vec2::DOWN;
-                        }
-                        Action::ScrollLeft => {
-                            viewport.this_pass.scroll_delta.0 += DISTANCE * Vec2::LEFT;
-                        }
-                        Action::ScrollRight => {
-                            viewport.this_pass.scroll_delta.0 += DISTANCE * Vec2::RIGHT;
-                        }
-                        _ => return false,
-                    }
-                    true
-                });
-        });
 
         res
     }
@@ -2467,7 +2519,7 @@ impl Context {
         #[cfg(debug_assertions)]
         self.debug_painting();
 
-        let mut output = self.write(|ctx| ctx.end_pass());
+        let mut output = self.write_accesskit_state(|ctx| ctx.end_pass());
 
         let plugins = self.read(|ctx| ctx.plugins.ordered_plugins());
         plugins.on_output(self, &mut output);
@@ -3714,10 +3766,16 @@ impl Context {
         id: Id,
         writer: impl FnOnce(&mut accesskit::Node) -> R,
     ) -> Option<R> {
+        if !self.may_collect_accesskit() {
+            return None;
+        }
         self.write(|ctx| ctx.accesskit_node_builder(id).map(writer))
     }
 
     pub(crate) fn register_accesskit_parent(&self, id: Id, parent_id: Id) {
+        if !self.may_collect_accesskit() {
+            return;
+        }
         self.write(|ctx| {
             if let Some(state) = ctx.viewport().this_pass.accesskit_state.as_mut() {
                 state.parent_map.insert(id, parent_id);
@@ -3727,12 +3785,12 @@ impl Context {
 
     /// Enable generation of AccessKit tree updates in all future frames.
     pub fn enable_accesskit(&self) {
-        self.write(|ctx| ctx.is_accesskit_enabled = true);
+        self.write_accesskit_state(|ctx| ctx.is_accesskit_enabled = true);
     }
 
     /// Disable generation of AccessKit tree updates in all future frames.
     pub fn disable_accesskit(&self) {
-        self.write(|ctx| ctx.is_accesskit_enabled = false);
+        self.write_accesskit_state(|ctx| ctx.is_accesskit_enabled = false);
     }
 }
 
@@ -4423,7 +4481,7 @@ fn is_accesskit_visible(widgets: &crate::WidgetRects, parent_map: &IdMap<Id>, mu
 
 #[cfg(test)]
 mod test {
-    use super::Context;
+    use super::{Context, FontDefinitions};
 
     #[test]
     fn test_single_pass() {
@@ -4568,5 +4626,79 @@ mod test {
             );
             output.drop_without_applying_deltas();
         }
+    }
+
+    /// Run a pass with one button, calling `during_pass` before the button is added.
+    ///
+    /// Returns whether a node builder closure ran for it and whether the pass
+    /// output carries its node.
+    fn button_accesskit_pass(ctx: &Context, during_pass: impl Fn(&Context)) -> (bool, bool) {
+        let mut seen = None;
+        let output = ctx.run_ui(Default::default(), |ui| {
+            during_pass(ui.ctx());
+            let response = ui.button("button");
+            let builder_ran = ui
+                .ctx()
+                .accesskit_node_builder(response.id, |_| ())
+                .is_some();
+            seen = Some((response.id, builder_ran));
+        });
+        let (id, builder_ran) = seen.expect("the ui closure runs");
+        let in_update = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .is_some_and(|update| {
+                update
+                    .nodes
+                    .iter()
+                    .any(|(node_id, _)| *node_id == id.accesskit_id())
+            });
+        output.drop_without_applying_deltas();
+        (builder_ran, in_update)
+    }
+
+    #[test]
+    fn test_accesskit_off_builds_no_nodes() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+
+        assert_eq!(button_accesskit_pass(&ctx, |_| {}), (false, false));
+    }
+
+    #[test]
+    fn test_accesskit_on_builds_nodes() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        ctx.enable_accesskit();
+
+        assert_eq!(button_accesskit_pass(&ctx, |_| {}), (true, true));
+    }
+
+    /// Disabling AccessKit mid-pass still finishes the tree of that pass.
+    #[test]
+    fn test_accesskit_disabled_mid_pass() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        ctx.enable_accesskit();
+
+        assert_eq!(
+            button_accesskit_pass(&ctx, Context::disable_accesskit),
+            (true, true)
+        );
+        assert_eq!(button_accesskit_pass(&ctx, |_| {}), (false, false));
+    }
+
+    /// Enabling AccessKit mid-pass starts building the tree from the next pass.
+    #[test]
+    fn test_accesskit_enabled_mid_pass() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+
+        assert_eq!(
+            button_accesskit_pass(&ctx, Context::enable_accesskit),
+            (false, false)
+        );
+        assert_eq!(button_accesskit_pass(&ctx, |_| {}), (true, true));
     }
 }
