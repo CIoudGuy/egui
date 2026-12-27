@@ -52,6 +52,12 @@ vec3 dither_interleaved(vec3 rgb, float levels) {
 // text's inverse luminance would have, with `contrast` toward light
 // backgrounds.
 float coverage_for_color(float coverage, float src, float contrast, float gamma) {
+    // In the white luminance bin, dst is zero and the contrast term vanishes.
+    // Evaluate it directly to avoid losing partial coverage on AMD OpenGL.
+    if (src >= 1.0) {
+        return pow(coverage, 1.0 / gamma);
+    }
+
     float dst = 1.0 - src;
     float lin_dst = pow(dst, gamma);
     float srca = coverage + (1.0 - coverage) * contrast * lin_dst * coverage;
