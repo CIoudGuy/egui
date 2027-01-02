@@ -3,9 +3,13 @@
     // But apparently some devices don't support it, so we have to check first.
     #if defined(GL_FRAGMENT_PRECISION_HIGH) && GL_FRAGMENT_PRECISION_HIGH == 1
         precision highp float;
+        const float SAFE_POW_MIN = 1e-5;
     #else
         precision mediump float;
+        const float SAFE_POW_MIN = 1e-4;
     #endif
+#else
+    const float SAFE_POW_MIN = 1e-5;
 #endif
 
 uniform sampler2D u_sampler;
@@ -47,19 +51,27 @@ vec3 dither_interleaved(vec3 rgb, float levels) {
     return rgb + noise / (levels - 1.0);
 }
 
+// Guard pow(x, y) against x <= 0: AMD RDNA and some mobile drivers lower pow
+// via exp2(y * log2(x)) and emit NaN when x == 0 (pure white dst == 0 or pure
+// black src == 0). Clamping inside pow also prevents speculative SIMD lane
+// evaluation from feeding 0 into log2.
+float safe_pow(float x, float y) {
+    return x > 0.0 ? pow(max(x, SAFE_POW_MIN), y) : 0.0;
+}
+
 // Skia's mask gamma (SkTMaskGamma_build_correcting_lut) for a coverage and a
 // text luminance: blending corrected for `gamma` against the background the
 // text's inverse luminance would have, with `contrast` toward light
 // backgrounds.
 float coverage_for_color(float coverage, float src, float contrast, float gamma) {
     float dst = 1.0 - src;
-    float lin_dst = pow(dst, gamma);
-    float srca = coverage + (1.0 - coverage) * contrast * lin_dst * coverage;
+    float lin_dst = safe_pow(dst, gamma);
+    float srca = clamp(coverage + (1.0 - coverage) * contrast * lin_dst * coverage, 0.0, 1.0);
     if (abs(src - dst) < 1.0 / 256.0) {
         return srca;
     }
-    float lin_out = pow(src, gamma) * srca + (1.0 - srca) * lin_dst;
-    return clamp((pow(lin_out, 1.0 / gamma) - dst) / (src - dst), 0.0, 1.0);
+    float lin_out = safe_pow(src, gamma) * srca + (1.0 - srca) * lin_dst;
+    return clamp((safe_pow(lin_out, 1.0 / gamma) - dst) / (src - dst), 0.0, 1.0);
 }
 
 void main() {

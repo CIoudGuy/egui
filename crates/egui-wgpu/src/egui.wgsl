@@ -44,7 +44,10 @@ fn dither_interleaved(rgb: vec3<f32>, levels: f32, frag_coord: vec4<f32>) -> vec
 fn linear_from_gamma_rgb(srgb: vec3<f32>) -> vec3<f32> {
     let cutoff = srgb < vec3<f32>(0.04045);
     let lower = srgb / vec3<f32>(12.92);
-    let higher = pow((srgb + vec3<f32>(0.055)) / vec3<f32>(1.055), vec3<f32>(2.4));
+    let higher = pow(
+        max((srgb + vec3<f32>(0.055)) / vec3<f32>(1.055), vec3<f32>(1e-5)),
+        vec3<f32>(2.4),
+    );
     return select(higher, lower, cutoff);
 }
 
@@ -52,7 +55,7 @@ fn linear_from_gamma_rgb(srgb: vec3<f32>) -> vec3<f32> {
 fn gamma_from_linear_rgb(rgb: vec3<f32>) -> vec3<f32> {
     let cutoff = rgb < vec3<f32>(0.0031308);
     let lower = rgb * vec3<f32>(12.92);
-    let higher = vec3<f32>(1.055) * pow(rgb, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    let higher = vec3<f32>(1.055) * pow(max(rgb, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
     return select(higher, lower, cutoff);
 }
 

@@ -1,8 +1,5 @@
 #![expect(clippy::undocumented_unsafe_blocks)]
-#![expect(clippy::unwrap_used)] // TODO(emilk): avoid unwraps
 #![expect(unsafe_code)]
-
-use core::convert::TryInto as _;
 
 /// Helper for parsing and interpreting the OpenGL shader version.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -31,18 +28,26 @@ impl ShaderVersion {
 
     #[inline]
     pub(crate) fn parse(glsl_ver: &str) -> Self {
-        let start = glsl_ver.find(|c| char::is_ascii_digit(&c)).unwrap();
+        let Some(start) = glsl_ver.find(|c| char::is_ascii_digit(&c)) else {
+            return if glsl_ver.contains(" ES ") {
+                Self::Es100
+            } else {
+                Self::Gl120
+            };
+        };
         let es = glsl_ver[..start].contains(" ES ");
         let ver = glsl_ver[start..]
             .split_once(' ')
             .map_or(&glsl_ver[start..], |x| x.0);
-        let [maj, min]: [u8; 2] = ver
-            .splitn(3, '.')
-            .take(2)
-            .map(|x| x.parse().unwrap_or_default())
-            .collect::<Vec<u8>>()
-            .try_into()
-            .unwrap();
+        let mut parts = ver.split('.');
+        let maj = parts
+            .next()
+            .and_then(|x| x.parse::<u8>().ok())
+            .unwrap_or(0);
+        let min = parts
+            .next()
+            .and_then(|x| x.parse::<u8>().ok())
+            .unwrap_or(0);
         if es {
             if maj >= 3 { Self::Es300 } else { Self::Es100 }
         } else if maj > 1 || (maj == 1 && min >= 40) {
@@ -91,7 +96,23 @@ fn test_shader_version() {
         ("WebGL GLSL ES 3.00 foo bar", Es300),
         ("WebGL GLSL ES 3.00", Es300),
         ("WebGL GLSL ES 1.0 foo bar", Es100),
+        ("", Gl120),
+        ("OpenGL ES GLSL", Es100),
+        ("3", Gl140),
+        ("OpenGL ES GLSL 3", Es300),
     ] {
         assert_eq!(ShaderVersion::parse(s), v);
     }
+}
+
+#[test]
+fn test_fragment_shader_guards_pow_domain() {
+    let frag = include_str!("shader/fragment.glsl");
+    assert!(frag.contains("float safe_pow("));
+    assert!(frag.contains("safe_pow(dst, gamma)"));
+    assert!(frag.contains("safe_pow(src, gamma)"));
+    assert!(frag.contains("safe_pow(lin_out, 1.0 / gamma)"));
+    assert!(!frag.contains(" pow(dst"));
+    assert!(!frag.contains(" pow(src"));
+    assert!(!frag.contains("(pow(lin_out"));
 }
